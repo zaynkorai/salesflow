@@ -19,7 +19,7 @@ const (
 
 type document struct {
 	Source    string    `json:"source"`
-	Content   string    `json:"content"`
+	Content  string    `json:"content"`
 	Embedding []float64 `json:"embedding"`
 }
 
@@ -51,10 +51,13 @@ func FetchSimilarCaseStudy(ctx context.Context, client *llm.Client, description 
 }
 
 func loadOrBuildStore(ctx context.Context, client *llm.Client, storePath, docsDir string) ([]document, error) {
-	if data, err := os.ReadFile(storePath); err == nil && len(data) > 0 {
-		var docs []document
-		if err := json.Unmarshal(data, &docs); err == nil && len(docs) > 0 {
-			return docs, nil
+	// Check if cached store is still valid by comparing mod times.
+	if !isCacheStale(storePath, docsDir) {
+		if data, err := os.ReadFile(storePath); err == nil && len(data) > 0 {
+			var docs []document
+			if err := json.Unmarshal(data, &docs); err == nil && len(docs) > 0 {
+				return docs, nil
+			}
 		}
 	}
 
@@ -80,7 +83,7 @@ func loadOrBuildStore(ctx context.Context, client *llm.Client, storePath, docsDi
 		}
 		docs = append(docs, document{
 			Source:    fullPath,
-			Content:   content,
+			Content:  content,
 			Embedding: vec,
 		})
 	}
@@ -96,6 +99,33 @@ func loadOrBuildStore(ctx context.Context, client *llm.Client, storePath, docsDi
 		return nil, err
 	}
 	return docs, nil
+}
+
+// isCacheStale returns true if the vector store is missing, empty, or older than
+// any file in the case studies directory.
+func isCacheStale(storePath, docsDir string) bool {
+	storeInfo, err := os.Stat(storePath)
+	if err != nil {
+		return true // cache doesn't exist
+	}
+
+	entries, err := os.ReadDir(docsDir)
+	if err != nil {
+		return true
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return true
+		}
+		if info.ModTime().After(storeInfo.ModTime()) {
+			return true // a source file is newer than the cache
+		}
+	}
+	return false
 }
 
 func cosineSimilarity(a, b []float64) float64 {

@@ -13,6 +13,8 @@ import (
 
 	"salesflow/internal/llm"
 	"salesflow/internal/prompts"
+	"salesflow/internal/retry"
+	"salesflow/internal/state"
 )
 
 // ExtractCompanyName extracts the domain portion from a professional email address.
@@ -35,12 +37,12 @@ func ExtractLinkedInURLBase(results []SearchResult) string {
 }
 
 // ExtractLinkedInURL uses the LLM to select the personal LinkedIn URL from Google search results.
-func ExtractLinkedInURL(ctx context.Context, client *llm.Client, results []SearchResult) (string, error) {
+func ExtractLinkedInURL(ctx context.Context, client *llm.Client, results []SearchResult, model string) (string, error) {
 	raw, err := json.Marshal(results)
 	if err != nil {
 		return "", err
 	}
-	out, err := client.Invoke(ctx, prompts.ExtractLinkedInURLPrompt, string(raw), "gemini-1.5-flash")
+	out, err := client.Invoke(ctx, prompts.ExtractLinkedInURLPrompt, string(raw), model)
 	if err != nil {
 		return "", err
 	}
@@ -55,58 +57,59 @@ func ScrapeLinkedIn(ctx context.Context, linkedinURL string, isCompany bool) (ma
 	}
 	endpoint := base + "?linkedin_url=" + url.QueryEscape(linkedinURL)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("x-rapidapi-key", os.Getenv("RAPIDAPI_KEY"))
-	req.Header.Set("x-rapidapi-host", "fresh-linkedin-profile-data.p.rapidapi.com")
-
-	httpClient := &http.Client{Timeout: 30 * time.Second}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("linkedin scrape failed with status code: %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
 	var data map[string]any
-	if err := json.Unmarshal(body, &data); err != nil {
-		return nil, err
-	}
-	return data, nil
+	err := retry.Do(ctx, retry.DefaultMaxRetries, func() error {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if reqErr != nil {
+			return reqErr
+		}
+		req.Header.Set("x-rapidapi-key", os.Getenv("RAPIDAPI_KEY"))
+		req.Header.Set("x-rapidapi-host", "fresh-linkedin-profile-data.p.rapidapi.com")
+
+		httpClient := &http.Client{Timeout: 30 * time.Second}
+		resp, respErr := httpClient.Do(req)
+		if respErr != nil {
+			return respErr
+		}
+		defer resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("linkedin scrape HTTP %d", resp.StatusCode)
+		}
+		body, bodyErr := io.ReadAll(resp.Body)
+		if bodyErr != nil {
+			return bodyErr
+		}
+		return json.Unmarshal(body, &data)
+	})
+	return data, err
 }
 
 // ResearchLeadOnLinkedIn searches for the lead's LinkedIn profile, scrapes it, and summarizes it.
-func ResearchLeadOnLinkedIn(ctx context.Context, client *llm.Client, leadName, leadEmail string) (profileSummary, companyName, companyWebsite, companyLinkedInURL string, err error) {
+// Returns typed errors (state.ErrURLNotFound, state.ErrProfileNotFound) instead of sentinel strings.
+func ResearchLeadOnLinkedIn(ctx context.Context, client *llm.Client, leadName, leadEmail, model string) (profileSummary, companyName, companyWebsite, companyLinkedInURL string, err error) {
 	domain := ExtractCompanyName(leadEmail)
 	query := fmt.Sprintf("LinkedIn %s %s", leadName, domain)
 
 	searchResults, err := GoogleSearch(ctx, query)
 	if err != nil {
-		return "", "", "", "", err
+		return "", "", "", "", fmt.Errorf("search for linkedin profile: %w", err)
 	}
-	leadURL, err := ExtractLinkedInURL(ctx, client, searchResults)
+	leadURL, err := ExtractLinkedInURL(ctx, client, searchResults, model)
 	if err != nil {
-		return "", "", "", "", err
+		return "", "", "", "", fmt.Errorf("extract linkedin URL: %w", err)
 	}
 	if leadURL == "" {
-		return "Lead LinkedIn URL not found.", "", "", "", nil
+		return "", "", "", "", state.ErrURLNotFound
 	}
 
 	linkedinData, err := ScrapeLinkedIn(ctx, leadURL, false)
 	if err != nil {
-		return "LinkedIn profile not found", "", "", "", nil
+		return "", "", "", "", fmt.Errorf("scrape linkedin profile: %w", err)
 	}
 	profileData, ok := linkedinData["data"].(map[string]any)
 	if !ok {
-		return "LinkedIn profile not found", "", "", "", nil
+		return "", "", "", "", state.ErrProfileNotFound
 	}
 
 	leadProfileContent := map[string]any{
@@ -136,9 +139,9 @@ func ResearchLeadOnLinkedIn(ctx context.Context, client *llm.Client, leadName, l
 
 	contentJSON, _ := json.MarshalIndent(leadProfileContent, "", "  ")
 	inputs := fmt.Sprintf("# Lead Name: %s\n\n# LinkedIn Scraped Information:\n%s", leadName, string(contentJSON))
-	profileSummary, err = client.Invoke(ctx, prompts.SummarizeLinkedInProfilePrompt, inputs, "gemini-1.5-flash")
+	profileSummary, err = client.Invoke(ctx, prompts.SummarizeLinkedInProfilePrompt, inputs, model)
 	if err != nil {
-		return "", companyName, companyWebsite, companyLinkedInURL, err
+		return "", companyName, companyWebsite, companyLinkedInURL, fmt.Errorf("summarize linkedin profile: %w", err)
 	}
 	return profileSummary, companyName, companyWebsite, companyLinkedInURL, nil
 }

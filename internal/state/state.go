@@ -1,5 +1,15 @@
 package state
 
+import "errors"
+
+// Sentinel errors for partial-data scenarios.
+var (
+	ErrProfileNotFound  = errors.New("linkedin profile not found")
+	ErrURLNotFound      = errors.New("linkedin URL not found")
+	ErrCompanyNotFound  = errors.New("company linkedin profile not found")
+	ErrNewsFetchFailed  = errors.New("failed to fetch recent news")
+)
+
 // SocialMediaLinks holds discovered blog and social profile URLs for a company.
 type SocialMediaLinks struct {
 	Blog     string `json:"blog"`
@@ -38,20 +48,25 @@ type GraphInputState struct {
 	LeadsIDs []string `json:"leads_ids"`
 }
 
+// LeadResult holds the outcome for a single lead processing attempt.
+type LeadResult struct {
+	Lead  LeadData `json:"lead"`
+	Score string   `json:"score"`
+	Error string   `json:"error,omitempty"`
+}
+
 // GraphState holds the mutable state passed between workflow nodes.
 type GraphState struct {
-	LeadsIDs                 []string         `json:"leads_ids"`
-	LeadsData                []map[string]any `json:"leads_data"`
-	Leads                    []LeadData       `json:"leads"`
-	CurrentLead              *LeadData        `json:"current_lead"`
-	LeadScore                string           `json:"lead_score"`
-	CompanyData              CompanyData      `json:"company_data"`
-	Reports                  []Report         `json:"reports"`
-	ReportsFolderLink        string           `json:"reports_folder_link"`
-	CustomOutreachReportLink string           `json:"custom_outreach_report_link"`
-	PersonalizedEmail        string           `json:"personalized_email"`
-	InterviewScript          string           `json:"interview_script"`
-	NumberLeads              int              `json:"number_leads"`
+	LeadsIDs                 []string    `json:"leads_ids"`
+	Leads                    []LeadData  `json:"leads"`
+	CurrentLead              *LeadData   `json:"current_lead"`
+	LeadScore                string      `json:"lead_score"`
+	CompanyData              CompanyData `json:"company_data"`
+	Reports                  []Report    `json:"reports"`
+	ReportsFolderLink        string      `json:"reports_folder_link"`
+	CustomOutreachReportLink string      `json:"custom_outreach_report_link"`
+	NumberLeads              int         `json:"number_leads"`
+	Results                  []LeadResult `json:"results"`
 }
 
 // WebsiteData is the structured LLM output for company website analysis.

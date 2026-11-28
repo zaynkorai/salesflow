@@ -11,11 +11,13 @@ import (
 	"reflect"
 	"strings"
 	"time"
+
+	"salesflow/internal/retry"
 )
 
 const (
 	DefaultProvider = "google"
-	DefaultModel    = "gemini-1.5-flash"
+	DefaultModel    = "gemini-2.0-flash"
 )
 
 // Client calls LLM providers (Google Gemini, OpenAI, Anthropic) over HTTP.
@@ -24,11 +26,14 @@ type Client struct {
 	Provider   string
 }
 
-// NewClient creates an LLM client using the default provider ("google").
-func NewClient() *Client {
+// NewClient creates an LLM client. Provider is read from the argument or defaults to "google".
+func NewClient(provider string) *Client {
+	if provider == "" {
+		provider = DefaultProvider
+	}
 	return &Client{
 		HTTPClient: &http.Client{Timeout: 120 * time.Second},
-		Provider:   DefaultProvider,
+		Provider:   provider,
 	}
 }
 
@@ -37,16 +42,23 @@ func (c *Client) Invoke(ctx context.Context, systemPrompt, userMessage, model st
 	if model == "" {
 		model = DefaultModel
 	}
-	switch c.Provider {
-	case "google", "":
-		return c.invokeGemini(ctx, systemPrompt, userMessage, model, nil)
-	case "openai":
-		return c.invokeOpenAI(ctx, systemPrompt, userMessage, model, false)
-	case "anthropic":
-		return c.invokeAnthropic(ctx, systemPrompt, userMessage, model)
-	default:
-		return "", fmt.Errorf("unsupported LLM provider: %s", c.Provider)
-	}
+
+	var result string
+	err := retry.Do(ctx, retry.DefaultMaxRetries, func() error {
+		var invokeErr error
+		switch c.Provider {
+		case "google", "":
+			result, invokeErr = c.invokeGemini(ctx, systemPrompt, userMessage, model, nil)
+		case "openai":
+			result, invokeErr = c.invokeOpenAI(ctx, systemPrompt, userMessage, model, false)
+		case "anthropic":
+			result, invokeErr = c.invokeAnthropic(ctx, systemPrompt, userMessage, model)
+		default:
+			return fmt.Errorf("unsupported LLM provider: %s", c.Provider)
+		}
+		return invokeErr
+	})
+	return result, err
 }
 
 // InvokeStructured sends a prompt expecting a JSON object matching T and unmarshals it into T.
@@ -57,18 +69,21 @@ func InvokeStructured[T any](ctx context.Context, c *Client, systemPrompt, userM
 	}
 
 	var raw string
-	var err error
-	switch c.Provider {
-	case "google", "":
-		schema := schemaForType(reflect.TypeOf(zero))
-		raw, err = c.invokeGemini(ctx, systemPrompt, userMessage, model, schema)
-	case "openai":
-		raw, err = c.invokeOpenAI(ctx, systemPrompt, userMessage, model, true)
-	case "anthropic":
-		raw, err = c.invokeAnthropic(ctx, systemPrompt+"\nReturn ONLY valid JSON matching the requested fields.", userMessage, model)
-	default:
-		return zero, fmt.Errorf("unsupported LLM provider: %s", c.Provider)
-	}
+	err := retry.Do(ctx, retry.DefaultMaxRetries, func() error {
+		var invokeErr error
+		switch c.Provider {
+		case "google", "":
+			schema := schemaForType(reflect.TypeOf(zero))
+			raw, invokeErr = c.invokeGemini(ctx, systemPrompt, userMessage, model, schema)
+		case "openai":
+			raw, invokeErr = c.invokeOpenAI(ctx, systemPrompt, userMessage, model, true)
+		case "anthropic":
+			raw, invokeErr = c.invokeAnthropic(ctx, systemPrompt+"\nReturn ONLY valid JSON matching the requested fields.", userMessage, model)
+		default:
+			return fmt.Errorf("unsupported LLM provider: %s", c.Provider)
+		}
+		return invokeErr
+	})
 	if err != nil {
 		return zero, err
 	}
@@ -120,7 +135,7 @@ func (c *Client) invokeGemini(ctx context.Context, systemPrompt, userMessage, mo
 		return "", fmt.Errorf("GEMINI_API_KEY or GOOGLE_API_KEY is not set")
 	}
 
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, apiKey)
+	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", model, apiKey)
 	genConfig := map[string]any{
 		"temperature": 0.1,
 	}
@@ -142,7 +157,7 @@ func (c *Client) invokeGemini(ctx context.Context, systemPrompt, userMessage, mo
 		"generationConfig": genConfig,
 	}
 
-	body, err := c.doJSON(ctx, http.MethodPost, url, nil, payload)
+	body, err := c.doJSON(ctx, http.MethodPost, endpoint, nil, payload)
 	if err != nil {
 		return "", err
 	}
@@ -160,7 +175,7 @@ func (c *Client) invokeGemini(ctx context.Context, systemPrompt, userMessage, mo
 		return "", fmt.Errorf("decode gemini response: %w", err)
 	}
 	if len(resp.Candidates) == 0 || len(resp.Candidates[0].Content.Parts) == 0 {
-		return "", fmt.Errorf("empty response from gemini: %s", string(body))
+		return "", fmt.Errorf("empty response from gemini")
 	}
 	var out strings.Builder
 	for _, p := range resp.Candidates[0].Content.Parts {
@@ -249,6 +264,14 @@ func (c *Client) invokeAnthropic(ctx context.Context, systemPrompt, userMessage,
 	return resp.Content[0].Text, nil
 }
 
+// redactURL removes query parameters to avoid leaking API keys in error messages.
+func redactURL(rawURL string) string {
+	if idx := strings.IndexByte(rawURL, '?'); idx >= 0 {
+		return rawURL[:idx] + "?<redacted>"
+	}
+	return rawURL
+}
+
 func (c *Client) doJSON(ctx context.Context, method, url string, headers map[string]string, payload any) ([]byte, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -272,7 +295,7 @@ func (c *Client) doJSON(ctx context.Context, method, url string, headers map[str
 		return nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, url, string(body))
+		return nil, fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, redactURL(url), string(body))
 	}
 	return body, nil
 }

@@ -7,6 +7,7 @@ var AvailableStatuses = []string{
 	"NEW",
 	"UNQUALIFIED",
 	"ATTEMPTED_TO_CONTACT",
+	"ERROR",
 }
 
 // LeadLoader defines the interface for fetching and updating lead records in a CRM.
