@@ -2,11 +2,15 @@ package workflow
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"salesflow/internal/config"
 	"salesflow/internal/crm"
 	"salesflow/internal/googleapi"
 	"salesflow/internal/llm"
@@ -18,21 +22,9 @@ import (
 	"salesflow/internal/utils"
 )
 
-const (
-	colorReset  = "\033[0m"
-	colorYellow = "\033[33m"
-	colorGreen  = "\033[32m"
-	colorRed    = "\033[31m"
-)
-
-// SendEmailDirectly controls whether generated emails are sent immediately via Gmail.
-var SendEmailDirectly = false
-
-// SaveToGoogleDocs controls whether all reports are uploaded to Google Docs in addition to local files.
-var SaveToGoogleDocs = false
-
 // OutReachAutomationNodes implements each step of the sales outreach workflow.
 type OutReachAutomationNodes struct {
+	Config          *config.AppConfig
 	LeadLoader      crm.LeadLoader
 	DocsManager     *googleapi.DocsManager
 	GmailClient     *googleapi.GmailClient
@@ -41,14 +33,18 @@ type OutReachAutomationNodes struct {
 	mu              sync.Mutex
 }
 
-// NewOutReachAutomationNodes constructs a node runner with the given CRM loader.
-func NewOutReachAutomationNodes(loader crm.LeadLoader) *OutReachAutomationNodes {
+// NewOutReachAutomationNodes constructs a node runner with the given CRM loader and config.
+func NewOutReachAutomationNodes(loader crm.LeadLoader, cfg *config.AppConfig) *OutReachAutomationNodes {
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+	}
 	auth := googleapi.NewTokenProvider()
 	return &OutReachAutomationNodes{
+		Config:      cfg,
 		LeadLoader:  loader,
 		DocsManager: googleapi.NewDocsManager(auth),
 		GmailClient: googleapi.NewGmailClient(auth),
-		LLM:         llm.NewClient(),
+		LLM:         llm.NewClient(cfg.Provider),
 	}
 }
 
@@ -61,8 +57,20 @@ func (n *OutReachAutomationNodes) appendReport(gs *state.GraphState, r state.Rep
 	gs.Reports = append(gs.Reports, r)
 }
 
+func (n *OutReachAutomationNodes) getReport(gs *state.GraphState, title string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return utils.GetReport(gs.Reports, title)
+}
+
+func (n *OutReachAutomationNodes) snapshotReports(gs *state.GraphState) []state.Report {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]state.Report(nil), gs.Reports...)
+}
+
 func (n *OutReachAutomationNodes) GetNewLeads(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Fetching new leads -----\n" + colorReset)
+	slog.Info("fetching new leads")
 	rawLeads, err := n.LeadLoader.FetchRecords(ctx, gs.LeadsIDs, "NEW")
 	if err != nil {
 		return err
@@ -71,14 +79,8 @@ func (n *OutReachAutomationNodes) GetNewLeads(ctx context.Context, gs *state.Gra
 	leads := make([]state.LeadData, 0, len(rawLeads))
 	for _, raw := range rawLeads {
 		id, _ := raw["id"].(string)
-		first, _ := raw["First Name"].(string)
-		last, _ := raw["Last Name"].(string)
-		if first == "" {
-			first, _ = raw["firstname"].(string)
-		}
-		if last == "" {
-			last, _ = raw["lastname"].(string)
-		}
+		first := strField(raw, "First Name", "firstname")
+		last := strField(raw, "Last Name", "lastname")
 		email := strField(raw, "Email", "email")
 		phone := strField(raw, "Phone", "phone")
 		address := strField(raw, "Address", "address")
@@ -92,44 +94,46 @@ func (n *OutReachAutomationNodes) GetNewLeads(ctx context.Context, gs *state.Gra
 		})
 	}
 
-	fmt.Printf("%s----- Fetched %d leads -----\n\n%s", colorYellow, len(leads), colorReset)
+	slog.Info("fetched leads", "count", len(leads))
 	gs.Leads = leads
 	gs.NumberLeads = len(leads)
 	return nil
 }
 
-func (n *OutReachAutomationNodes) CheckForRemainingLeads(gs *state.GraphState) {
-	fmt.Println(colorYellow + "----- Checking for remaining leads -----\n" + colorReset)
-	if len(gs.Leads) > 0 {
-		last := gs.Leads[len(gs.Leads)-1]
-		gs.Leads = gs.Leads[:len(gs.Leads)-1]
-		gs.CurrentLead = &last
-	} else {
-		gs.CurrentLead = nil
-	}
-}
-
-func (n *OutReachAutomationNodes) CheckIfThereMoreLeads(gs *state.GraphState) string {
-	if gs.NumberLeads > 0 {
-		fmt.Printf("%s----- Found %d more leads -----\n\n%s", colorYellow, gs.NumberLeads, colorReset)
-		return "Found leads"
-	}
-	fmt.Println(colorGreen + "----- Finished, No more leads -----\n" + colorReset)
-	return "No more leads"
-}
-
 func (n *OutReachAutomationNodes) FetchLinkedInProfileData(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Searching Lead data on LinkedIn -----\n" + colorReset)
 	lead := gs.CurrentLead
-	profileSummary, companyName, companyWebsite, companyLinkedInURL, err := tools.ResearchLeadOnLinkedIn(ctx, n.LLM, lead.Name, lead.Email)
-	if err != nil {
-		return err
+	if lead == nil {
+		return fmt.Errorf("no current lead set")
 	}
-	lead.Profile = profileSummary
+	start := time.Now()
+	slog.Info("searching lead data on LinkedIn", "lead_id", lead.ID, "lead_name", lead.Name)
 
-	companyProfile, err := tools.ResearchLeadCompany(ctx, companyLinkedInURL)
+	profileSummary, companyName, companyWebsite, companyLinkedInURL, err := tools.ResearchLeadOnLinkedIn(
+		ctx, n.LLM, lead.Name, lead.Email, n.Config.ModelFast,
+	)
 	if err != nil {
-		return err
+		if errors.Is(err, state.ErrURLNotFound) || errors.Is(err, state.ErrProfileNotFound) {
+			slog.Warn("lead LinkedIn profile unavailable, continuing with partial data", "lead_id", lead.ID, "reason", err)
+			lead.Profile = ""
+		} else {
+			return err
+		}
+	} else {
+		lead.Profile = profileSummary
+	}
+
+	var companyProfile string
+	if companyLinkedInURL != "" {
+		cp, cpErr := tools.ResearchLeadCompany(ctx, companyLinkedInURL)
+		if cpErr != nil {
+			if errors.Is(cpErr, state.ErrCompanyNotFound) {
+				slog.Warn("company LinkedIn profile unavailable", "company", companyName, "reason", cpErr)
+			} else {
+				return cpErr
+			}
+		} else {
+			companyProfile = cp
+		}
 	}
 
 	gs.CompanyData.Name = companyName
@@ -137,11 +141,15 @@ func (n *OutReachAutomationNodes) FetchLinkedInProfileData(ctx context.Context, 
 	gs.CompanyData.Profile = companyProfile
 	gs.Reports = nil
 	n.DriveFolderName = fmt.Sprintf("%s_%s", lead.Name, companyName)
+
+	slog.Info("fetched LinkedIn data", "lead_id", lead.ID, "company", companyName, "duration", time.Since(start))
 	return nil
 }
 
 func (n *OutReachAutomationNodes) ReviewCompanyWebsite(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Scraping company website -----\n" + colorReset)
+	start := time.Now()
+	slog.Info("reviewing company website", "website", gs.CompanyData.Website)
+
 	if gs.CompanyData.Website != "" {
 		content, err := scraper.ScrapeWebsiteToMarkdown(ctx, gs.CompanyData.Website)
 		if err != nil {
@@ -152,7 +160,7 @@ func (n *OutReachAutomationNodes) ReviewCompanyWebsite(ctx context.Context, gs *
 			n.LLM,
 			prompts.WebsiteAnalysisPrompt(gs.CompanyData.Website),
 			content,
-			"gemini-1.5-flash",
+			n.Config.ModelFast,
 		)
 		if err != nil {
 			return err
@@ -162,7 +170,7 @@ func (n *OutReachAutomationNodes) ReviewCompanyWebsite(ctx context.Context, gs *
 		gs.CompanyData.SocialMediaLinks.Twitter = websiteInfo.Twitter
 		gs.CompanyData.SocialMediaLinks.YouTube = websiteInfo.YouTube
 
-		profile, err := tools.GenerateCompanyProfile(ctx, n.LLM, gs.CompanyData.Profile, websiteInfo.Summary)
+		profile, err := tools.GenerateCompanyProfile(ctx, n.LLM, gs.CompanyData.Profile, websiteInfo.Summary, n.Config.ModelFast)
 		if err != nil {
 			return err
 		}
@@ -179,7 +187,7 @@ func (n *OutReachAutomationNodes) ReviewCompanyWebsite(ctx context.Context, gs *
         %s
         `, gs.CurrentLead.Profile, gs.CompanyData.Profile)
 
-	reportContent, err := n.LLM.Invoke(ctx, prompts.LeadSearchReportPrompt, inputs, "gemini-1.5-flash")
+	reportContent, err := n.LLM.Invoke(ctx, prompts.LeadSearchReportPrompt, inputs, n.Config.ModelFast)
 	if err != nil {
 		return err
 	}
@@ -189,20 +197,22 @@ func (n *OutReachAutomationNodes) ReviewCompanyWebsite(ctx context.Context, gs *
 		Content:    reportContent,
 		IsMarkdown: true,
 	})
+	slog.Info("reviewed company website", "duration", time.Since(start))
 	return nil
 }
 
 func (n *OutReachAutomationNodes) AnalyzeBlogContent(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Analyzing company main blog -----\n" + colorReset)
 	blogURL := gs.CompanyData.SocialMediaLinks.Blog
+	companyName := gs.CompanyData.Name
 	if blogURL == "" {
 		return nil
 	}
+	slog.Info("analyzing company blog", "url", blogURL)
 	blogContent, err := scraper.ScrapeWebsiteToMarkdown(ctx, blogURL)
 	if err != nil {
 		return err
 	}
-	report, err := n.LLM.Invoke(ctx, prompts.BlogAnalysisPrompt(gs.CompanyData.Name), blogContent, "gemini-1.5-flash")
+	report, err := n.LLM.Invoke(ctx, prompts.BlogAnalysisPrompt(companyName), blogContent, n.Config.ModelFast)
 	if err != nil {
 		return err
 	}
@@ -215,37 +225,40 @@ func (n *OutReachAutomationNodes) AnalyzeBlogContent(ctx context.Context, gs *st
 }
 
 func (n *OutReachAutomationNodes) AnalyzeSocialMediaContent(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Analyzing company social media accounts -----\n" + colorReset)
 	ytURL := gs.CompanyData.SocialMediaLinks.YouTube
-	if ytURL != "" {
-		ytData, err := tools.GetYouTubeStats(ctx, ytURL)
-		if err != nil {
-			return err
-		}
-		insight, err := n.LLM.Invoke(ctx, prompts.YouTubeAnalysisPrompt(gs.CompanyData.Name), ytData, "gemini-1.5-flash")
-		if err != nil {
-			return err
-		}
-		n.appendReport(gs, state.Report{
-			Title:      "Youtube Analysis Report",
-			Content:    insight,
-			IsMarkdown: true,
-		})
+	companyName := gs.CompanyData.Name
+	if ytURL == "" {
+		return nil
 	}
-	// Facebook and Twitter analysis placeholders preserved from original workflow.
-	_ = gs.CompanyData.SocialMediaLinks.Facebook
-	_ = gs.CompanyData.SocialMediaLinks.Twitter
+	slog.Info("analyzing company YouTube channel", "url", ytURL)
+	ytData, err := tools.GetYouTubeStats(ctx, ytURL)
+	if err != nil {
+		return err
+	}
+	insight, err := n.LLM.Invoke(ctx, prompts.YouTubeAnalysisPrompt(companyName), ytData, n.Config.ModelFast)
+	if err != nil {
+		return err
+	}
+	n.appendReport(gs, state.Report{
+		Title:      "Youtube Analysis Report",
+		Content:    insight,
+		IsMarkdown: true,
+	})
 	return nil
 }
 
 func (n *OutReachAutomationNodes) AnalyzeRecentNews(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Analyzing recent news about company -----\n" + colorReset)
-	recentNews, err := tools.GetRecentNews(ctx, gs.CompanyData.Name)
+	companyName := gs.CompanyData.Name
+	if companyName == "" {
+		return nil
+	}
+	slog.Info("analyzing recent news", "company", companyName)
+	recentNews, err := tools.GetRecentNews(ctx, companyName)
 	if err != nil {
 		return err
 	}
-	prompt := prompts.NewsAnalysisPrompt(gs.CompanyData.Name, 6, utils.GetCurrentDate())
-	insight, err := n.LLM.Invoke(ctx, prompt, recentNews, "gemini-1.5-flash")
+	prompt := prompts.NewsAnalysisPrompt(companyName, 6, utils.GetCurrentDate())
+	insight, err := n.LLM.Invoke(ctx, prompt, recentNews, n.Config.ModelFast)
 	if err != nil {
 		return err
 	}
@@ -258,22 +271,12 @@ func (n *OutReachAutomationNodes) AnalyzeRecentNews(ctx context.Context, gs *sta
 }
 
 func (n *OutReachAutomationNodes) GenerateDigitalPresenceReport(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Generate Digital presence analysis report -----\n" + colorReset)
-	n.mu.Lock()
-	reports := append([]state.Report(nil), gs.Reports...)
-	n.mu.Unlock()
+	slog.Info("generating digital presence report", "company", gs.CompanyData.Name)
+	reports := n.snapshotReports(gs)
 
 	inputs := fmt.Sprintf(`
         # **Digital Presence Data:**
         ## **Blog Information:**
-
-        %s
-        
-        ## **Facebook Information:**
-
-        %s
-        
-        ## **Twitter Information:**
 
         %s
 
@@ -286,14 +289,12 @@ func (n *OutReachAutomationNodes) GenerateDigitalPresenceReport(ctx context.Cont
         %s
         `,
 		utils.GetReport(reports, "Blog Analysis Report"),
-		utils.GetReport(reports, "Facebook Analysis Report"),
-		utils.GetReport(reports, "Twitter Analysis Report"),
 		utils.GetReport(reports, "Youtube Analysis Report"),
 		utils.GetReport(reports, "News Analysis Report"),
 	)
 
 	prompt := prompts.DigitalPresenceReportPrompt(gs.CompanyData.Name, utils.GetCurrentDate())
-	content, err := n.LLM.Invoke(ctx, prompt, inputs, "gemini-1.5-flash")
+	content, err := n.LLM.Invoke(ctx, prompt, inputs, n.Config.ModelFast)
 	if err != nil {
 		return err
 	}
@@ -306,24 +307,24 @@ func (n *OutReachAutomationNodes) GenerateDigitalPresenceReport(ctx context.Cont
 }
 
 func (n *OutReachAutomationNodes) GenerateFullLeadResearchReport(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Generate global lead analysis report -----\n" + colorReset)
+	slog.Info("generating global lead analysis report", "company", gs.CompanyData.Name)
 	inputs := fmt.Sprintf(`
         # **Lead & company Information:**
 
         %s
-        
+
         ---
 
         # **Digital Presence Information:**
 
         %s
         `,
-		utils.GetReport(gs.Reports, "General Lead Research Report"),
-		utils.GetReport(gs.Reports, "Digital Presence Report"),
+		n.getReport(gs, "General Lead Research Report"),
+		n.getReport(gs, "Digital Presence Report"),
 	)
 
 	prompt := prompts.GlobalLeadResearchReportPrompt(gs.CompanyData.Name, utils.GetCurrentDate())
-	fullReport, err := n.LLM.Invoke(ctx, prompt, inputs, "gemini-1.5-flash")
+	fullReport, err := n.LLM.Invoke(ctx, prompt, inputs, n.Config.ModelFast)
 	if err != nil {
 		return err
 	}
@@ -336,9 +337,9 @@ func (n *OutReachAutomationNodes) GenerateFullLeadResearchReport(ctx context.Con
 }
 
 func (n *OutReachAutomationNodes) ScoreLead(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Scoring lead -----\n" + colorReset)
-	globalReport := utils.GetReport(gs.Reports, "Global Lead Analysis Report")
-	score, err := n.LLM.Invoke(ctx, prompts.ScoreLeadPrompt, globalReport, "gemini-1.5-pro")
+	slog.Info("scoring lead", "lead_id", gs.CurrentLead.ID)
+	globalReport := n.getReport(gs, "Global Lead Analysis Report")
+	score, err := n.LLM.Invoke(ctx, prompts.ScoreLeadPrompt, globalReport, n.Config.ModelStrong)
 	if err != nil {
 		return err
 	}
@@ -347,20 +348,23 @@ func (n *OutReachAutomationNodes) ScoreLead(ctx context.Context, gs *state.Graph
 }
 
 func (n *OutReachAutomationNodes) CheckIfQualified(gs *state.GraphState) string {
-	fmt.Printf("Score: %s\n", gs.LeadScore)
+	threshold := n.Config.QualificationThreshold
+	if threshold <= 0 {
+		threshold = 7.0
+	}
 	val, err := strconv.ParseFloat(strings.TrimSpace(gs.LeadScore), 64)
-	if err == nil && val >= 7 {
-		fmt.Println(colorGreen + "Lead is qualified\n" + colorReset)
+	if err == nil && val >= threshold {
+		slog.Info("lead qualified", "score", gs.LeadScore, "threshold", threshold)
 		return "qualified"
 	}
-	fmt.Println(colorRed + "Lead is not qualified\n" + colorReset)
+	slog.Info("lead not qualified", "score", gs.LeadScore, "threshold", threshold)
 	return "not qualified"
 }
 
 func (n *OutReachAutomationNodes) GenerateCustomOutreachReport(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Crafting Custom outreach report based on gathered information -----\n" + colorReset)
-	generalReport := utils.GetReport(gs.Reports, "General Lead Research Report")
-	globalReport := utils.GetReport(gs.Reports, "Global Lead Analysis Report")
+	slog.Info("crafting custom outreach report", "lead_id", gs.CurrentLead.ID)
+	generalReport := n.getReport(gs, "General Lead Research Report")
+	globalReport := n.getReport(gs, "Global Lead Analysis Report")
 
 	caseStudy, err := rag.FetchSimilarCaseStudy(ctx, n.LLM, generalReport)
 	if err != nil {
@@ -379,7 +383,7 @@ func (n *OutReachAutomationNodes) GenerateCustomOutreachReport(ctx context.Conte
         %s
         `, globalReport, caseStudy)
 
-	draftReport, err := n.LLM.Invoke(ctx, prompts.GenerateOutreachReportPrompt, inputs, "gemini-1.5-pro")
+	draftReport, err := n.LLM.Invoke(ctx, prompts.GenerateOutreachReportPrompt, inputs, n.Config.ModelStrong)
 	if err != nil {
 		return err
 	}
@@ -395,7 +399,7 @@ func (n *OutReachAutomationNodes) GenerateCustomOutreachReport(ctx context.Conte
         ** Case study link**: https://elevateAI.com/case-studies/A
         `, draftReport)
 
-	revisedReport, err := n.LLM.Invoke(ctx, prompts.ProofReaderPrompt, proofInputs, "gemini-1.5-flash")
+	revisedReport, err := n.LLM.Invoke(ctx, prompts.ProofReaderPrompt, proofInputs, n.Config.ModelFast)
 	if err != nil {
 		return err
 	}
@@ -410,8 +414,10 @@ func (n *OutReachAutomationNodes) GenerateCustomOutreachReport(ctx context.Conte
 }
 
 func (n *OutReachAutomationNodes) GeneratePersonalizedEmail(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Generating personalized email -----\n" + colorReset)
-	generalReport := utils.GetReport(gs.Reports, "General Lead Research Report")
+	slog.Info("generating personalized email", "lead_id", gs.CurrentLead.ID)
+	generalReport := n.getReport(gs, "General Lead Research Report")
+	recipientEmail := gs.CurrentLead.Email
+	outreachLink := gs.CustomOutreachReportLink
 
 	leadData := fmt.Sprintf(`
         # **Lead & company Information:**
@@ -421,18 +427,18 @@ func (n *OutReachAutomationNodes) GeneratePersonalizedEmail(ctx context.Context,
         # Outreach report Link:
 
         %s
-        `, generalReport, gs.CustomOutreachReportLink)
+        `, generalReport, outreachLink)
 
-	output, err := llm.InvokeStructured[state.EmailResponse](ctx, n.LLM, prompts.PersonalizeEmailPrompt, leadData, "gemini-1.5-flash")
+	output, err := llm.InvokeStructured[state.EmailResponse](ctx, n.LLM, prompts.PersonalizeEmailPrompt, leadData, n.Config.ModelFast)
 	if err != nil {
 		return err
 	}
 
-	if err := n.GmailClient.CreateDraftEmail(ctx, gs.CurrentLead.Email, output.Subject, output.Email); err != nil {
+	if err := n.GmailClient.CreateDraftEmail(ctx, recipientEmail, output.Subject, output.Email); err != nil {
 		return err
 	}
-	if SendEmailDirectly {
-		if err := n.GmailClient.SendEmail(ctx, gs.CurrentLead.Email, output.Subject, output.Email); err != nil {
+	if n.Config.SendEmailDirectly {
+		if err := n.GmailClient.SendEmail(ctx, recipientEmail, output.Subject, output.Email); err != nil {
 			return err
 		}
 	}
@@ -446,10 +452,10 @@ func (n *OutReachAutomationNodes) GeneratePersonalizedEmail(ctx context.Context,
 }
 
 func (n *OutReachAutomationNodes) GenerateInterviewScript(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Generating interview script -----\n" + colorReset)
-	globalReport := utils.GetReport(gs.Reports, "Global Lead Analysis Report")
+	slog.Info("generating interview script", "lead_id", gs.CurrentLead.ID)
+	globalReport := n.getReport(gs, "Global Lead Analysis Report")
 
-	spinQuestions, err := n.LLM.Invoke(ctx, prompts.GenerateSpinQuestionsPrompt, globalReport, "gemini-1.5-flash")
+	spinQuestions, err := n.LLM.Invoke(ctx, prompts.GenerateSpinQuestionsPrompt, globalReport, n.Config.ModelFast)
 	if err != nil {
 		return err
 	}
@@ -464,7 +470,7 @@ func (n *OutReachAutomationNodes) GenerateInterviewScript(ctx context.Context, g
         %s
         `, globalReport, spinQuestions)
 
-	script, err := n.LLM.Invoke(ctx, prompts.WriteInterviewScriptPrompt, inputs, "gemini-1.5-flash")
+	script, err := n.LLM.Invoke(ctx, prompts.WriteInterviewScriptPrompt, inputs, n.Config.ModelFast)
 	if err != nil {
 		return err
 	}
@@ -478,12 +484,13 @@ func (n *OutReachAutomationNodes) GenerateInterviewScript(ctx context.Context, g
 }
 
 func (n *OutReachAutomationNodes) SaveReportsToGoogleDocs(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Save Reports to Google Docs -----\n" + colorReset)
-	if err := utils.SaveReportsLocally(gs.Reports); err != nil {
+	slog.Info("saving reports", "save_to_google_docs", n.Config.SaveToGoogleDocs)
+	reports := n.snapshotReports(gs)
+	if err := utils.SaveReportsLocally(reports); err != nil {
 		return err
 	}
-	if SaveToGoogleDocs {
-		for _, r := range gs.Reports {
+	if n.Config.SaveToGoogleDocs {
+		for _, r := range reports {
 			if r.Title == "" {
 				continue
 			}
@@ -496,7 +503,7 @@ func (n *OutReachAutomationNodes) SaveReportsToGoogleDocs(ctx context.Context, g
 }
 
 func (n *OutReachAutomationNodes) UpdateCRM(ctx context.Context, gs *state.GraphState) error {
-	fmt.Println(colorYellow + "----- Updating CRM records -----\n" + colorReset)
+	slog.Info("updating CRM records", "lead_id", gs.CurrentLead.ID)
 	newData := map[string]any{
 		"Status":           "ATTEMPTED_TO_CONTACT",
 		"Score":            gs.LeadScore,
@@ -510,6 +517,15 @@ func (n *OutReachAutomationNodes) UpdateCRM(ctx context.Context, gs *state.Graph
 	gs.Reports = nil
 	gs.NumberLeads--
 	return nil
+}
+
+// MarkLeadError updates a lead's CRM status to ERROR when processing fails.
+func (n *OutReachAutomationNodes) MarkLeadError(ctx context.Context, leadID string, leadErr error) error {
+	updates := map[string]any{
+		"Status":         "ERROR",
+		"Last Contacted": utils.GetCurrentDate(),
+	}
+	return n.LeadLoader.UpdateRecord(ctx, leadID, updates)
 }
 
 func strField(m map[string]any, keys ...string) string {

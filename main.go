@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 
 	"salesflow/internal/config"
@@ -14,9 +14,11 @@ import (
 
 func main() {
 	if err := config.LoadEnv(".env"); err != nil {
-		log.Fatalf("load .env: %v", err)
+		slog.Error("failed to load .env", "error", err)
+		os.Exit(1)
 	}
 
+	cfg := config.DefaultConfig()
 	ctx := context.Background()
 
 	// Use Airtable for accessing your leads list.
@@ -29,13 +31,14 @@ func main() {
 	// Alternatively, use Google Sheets:
 	// leadLoader, err := crm.NewGoogleSheetLeadLoader(ctx, nil, os.Getenv("SHEET_ID"), "")
 	// if err != nil {
-	// 	log.Fatalf("init google sheets loader: %v", err)
+	// 	slog.Error("init google sheets loader", "error", err)
+	// 	os.Exit(1)
 	// }
 
 	// Or HubSpot:
 	// leadLoader := crm.NewHubSpotLeadLoader(os.Getenv("HUBSPOT_API_KEY"))
 
-	automation := workflow.NewOutReachAutomation(leadLoader)
+	automation := workflow.NewOutReachAutomation(leadLoader, cfg)
 
 	// Lead IDs to process; leave empty to fetch all NEW leads.
 	inputs := state.GraphInputState{
@@ -44,7 +47,8 @@ func main() {
 
 	output, err := automation.Invoke(ctx, inputs)
 	if err != nil {
-		log.Fatalf("outreach automation failed: %v", err)
+		slog.Error("outreach automation failed", "error", err)
+		os.Exit(1)
 	}
 	fmt.Printf("%+v\n", output)
 }
